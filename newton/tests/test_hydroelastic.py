@@ -1485,7 +1485,7 @@ def test_hydroelastic_zero_gap_omits_speculative_contacts(test, device, reduce_c
 
 
 def test_hydroelastic_speculative_contact_stiffness(test, device, reduce_contacts):
-    """Give speculative contacts the pair's series stiffness times the fixed activation area."""
+    """Give each speculative contact the pair's series stiffness times the area it stands for."""
     model, state, _ = _build_margin_gap_boxes(device)
     pipeline = newton.CollisionPipeline(
         model,
@@ -1502,11 +1502,81 @@ def test_hydroelastic_speculative_contact_stiffness(test, device, reduce_contact
     count = int(contacts.rigid_contact_count.numpy()[0])
     test.assertGreater(count, 0)
     k_eff = 1.0e8 * 2.0e8 / (1.0e8 + 2.0e8)
-    np.testing.assert_allclose(
-        contacts.rigid_contact_stiffness.numpy()[:count],
-        1.0e-2 * k_eff,
-        rtol=1.0e-5,
-    )
+    area = contacts.rigid_contact_stiffness.numpy()[:count].astype(np.float64) / k_eff
+    if reduce_contacts:
+        # Reduction keeps one face per voxel of the reduction grid; it stands for that voxel, here the voxel's
+        # face along the boxes' common normal. The two boxes have the same grid.
+        extent = model.shape_collision_aabb_upper.numpy()[0] - model.shape_collision_aabb_lower.numpy()[0]
+        voxel = extent / model._shape_voxel_resolution.numpy()[0]
+        np.testing.assert_allclose(area, voxel[0] * voxel[1], rtol=1.0e-3)
+    else:
+        # Every face is exported with its own area: at most one marching-cubes cell.
+        voxel_size = float(np.max(model._texture_sdf_data.numpy()["voxel_size"]))
+        test.assertTrue(np.all(area > 0.0))
+        test.assertLess(area.max(), (2.0 * voxel_size) ** 2)
+    # Either way the rows together carry the area of the band between the 1 m x 1 m box faces.
+    test.assertGreater(area.sum(), 0.95)
+    test.assertLess(area.sum(), 1.3)
+
+    if reduce_contacts:
+        # Reduction bins a pair's speculative faces in the grid of the shape with the smaller reduction voxel.
+        def speculative_areas(shapes, reduce):
+            builder = newton.ModelBuilder()
+            for half_extents, xform, voxel_size in shapes:
+                cfg = newton.ModelBuilder.ShapeConfig(
+                    is_hydroelastic=True,
+                    kh=1.0e8,
+                    margin=0.0,
+                    gap=0.003,
+                    sdf_target_voxel_size=voxel_size,
+                    sdf_narrow_band_range=(-0.01, 0.01),
+                )
+                body = builder.add_body(xform=xform)
+                builder.add_shape_box(body, hx=half_extents[0], hy=half_extents[1], hz=half_extents[2], cfg=cfg)
+            pair_model = builder.finalize(device=device)
+            pair_pipeline = newton.CollisionPipeline(
+                pair_model,
+                broad_phase="explicit",
+                rigid_contact_max=20000,
+                sdf_hydroelastic_config=HydroelasticSDF.Config(
+                    reduce_contacts=reduce, pre_prune_contacts=reduce, buffer_fraction=1.0
+                ),
+            )
+            pair_contacts = pair_pipeline.contacts()
+            pair_pipeline.collide(pair_model.state(), pair_contacts)
+            pair_count = int(pair_contacts.rigid_contact_count.numpy()[0])
+            stiffness = pair_contacts.rigid_contact_stiffness.numpy()[:pair_count].astype(np.float64)
+            return np.sort(stiffness / (0.5 * 1.0e8)), pair_model
+
+        # A rod lying on its side over a platen whose SDF is finer. The platen is then shape b of the pair in
+        # both registration orders, and the rod's grid hosts the faces through the change of frame. The rod's
+        # voxels are longer along its axis: every voxel under the rod keeps one face, and that face stands for
+        # the voxel face that holds the axis.
+        lying = wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), 0.5 * np.pi)
+        rod = ((0.01, 0.01, 0.06), wp.transform(wp.vec3(0.03, 0.02, 0.02 + 0.01 + 0.001), lying), 0.004)
+        platen = ((0.1, 0.1, 0.02), wp.transform_identity(), 0.002)
+        for shapes in ((rod, platen), (platen, rod)):
+            areas, pair_model = speculative_areas(shapes, True)
+            rod_index = shapes.index(rod)
+            extent = (
+                pair_model.shape_collision_aabb_upper.numpy()[rod_index]
+                - pair_model.shape_collision_aabb_lower.numpy()[rod_index]
+            )
+            resolution = pair_model._shape_voxel_resolution.numpy()[rod_index]
+            rod_voxel = extent / resolution
+            test.assertEqual(len(areas), resolution[0] * resolution[2])
+            np.testing.assert_allclose(areas, rod_voxel[0] * rod_voxel[2], rtol=1.0e-3)
+
+        # Two equal cubes, the upper one turned: one grid per pair, so the area is counted once.
+        half = 0.05
+        turn = wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), np.pi / 6.0)
+        lower = ((half, half, half), wp.transform_identity(), 0.004)
+        upper = ((half, half, half), wp.transform(wp.vec3(0.013, 0.007, 2.0 * half + 0.001), turn), 0.004)
+        for shapes in ((lower, upper), (upper, lower)):
+            reduced_area = speculative_areas(shapes, True)[0].sum()
+            unreduced_area = speculative_areas(shapes, False)[0].sum()
+            test.assertGreater(reduced_area, 0.9 * unreduced_area)
+            test.assertLess(reduced_area, 1.3 * unreduced_area)
 
 
 @requires(*MUJOCO_MODULES)
@@ -2346,13 +2416,17 @@ def test_exported_margin_stiffness_matches_shape_series_combination(test, device
     shape_kh = model.shape_material_kh.numpy()
     k_a = shape_kh[shape0[margin_mask]]
     k_b = shape_kh[shape1[margin_mask]]
-    expected_stiffness = 1.0e-2 * (k_a * k_b) / (k_a + k_b)
+    # Margin stiffness is the pairwise series stiffness times the area the kept face stands for: the volume
+    # of one reduction voxel over its width along the contact normal. The cubes are axis-aligned and have the
+    # same grid.
+    area = stiffness[margin_mask].astype(np.float64) / ((k_a * k_b) / (k_a + k_b))
+    extent = model.shape_collision_aabb_upper.numpy()[top_shape] - model.shape_collision_aabb_lower.numpy()[top_shape]
+    voxel = extent / model._shape_voxel_resolution.numpy()[top_shape]
     np.testing.assert_allclose(
-        stiffness[margin_mask],
-        expected_stiffness,
-        rtol=1.0e-5,
-        atol=1.0e-3,
-        err_msg="Exported margin stiffness must use the pairwise series combination",
+        area,
+        np.prod(voxel) / (np.abs(normal[margin_mask]) @ voxel),
+        rtol=1.0e-3,
+        err_msg="Exported margin stiffness must be the voxel's mean section times the pairwise series combination",
     )
 
 

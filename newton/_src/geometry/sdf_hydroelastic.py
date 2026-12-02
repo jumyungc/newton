@@ -55,7 +55,6 @@ from .contact_reduction_global import (
 )
 from .contact_reduction_hydroelastic import (
     EPS_SMALL,
-    SPECULATIVE_CONTACT_AREA,
     HydroelasticContactReduction,
     HydroelasticReductionConfig,
     export_hydroelastic_contact_to_buffer,
@@ -1929,7 +1928,8 @@ def get_decode_contacts_kernel(writer_func: Any = None):
             else:
                 k_a = shape_material_kh[shape_a]
                 k_b = shape_material_kh[shape_b]
-                c_stiffness = SPECULATIVE_CONTACT_AREA * get_effective_stiffness(k_a, k_b)
+                # Limit of the penetrating stiffness at zero separation under the linear law.
+                c_stiffness = area * get_effective_stiffness(k_a, k_b)
 
             # Create ContactData for the writer function
             contact_data = ContactData()

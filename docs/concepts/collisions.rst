@@ -2260,9 +2260,18 @@ Hydroelastic contacts use the same three margin-and-gap bands described in
      - No contact.
 
 Contacts in the gap region are speculative. Their separation is nonnegative,
-so they do not produce force in the current state. Newton assigns them a contact
-stiffness from the two materials' hydroelastic stiffness and a fixed
-activation area of 0.01 m\ :sup:`2`.
+so they do not produce force in the current state. Newton assigns each of them
+the stiffness its surface would have at touch: an area times the series
+combination of the two shapes' ``kh``. Without contact reduction the area is
+the face's own, so a solver that lets such a contact close within a step
+applies the force the linear pressure law predicts. With contact reduction
+all speculative faces of a pair are binned in the reduction grid of the shape
+with the smaller voxel (compared by the largest voxel face), and one face is
+kept per voxel. It stands for the speculative surface inside that voxel; its
+area is the voxel's volume divided by its width along the contact normal, the
+mean area of a flat surface with that normal inside one voxel. The estimate
+scales with the smaller collider; where the gap band is narrower than a voxel
+it is larger than the band.
 
 To recover the closest equivalent of the earlier geometric-surface behavior,
 set both ``margin=0.0`` and ``gap=0.0`` on the participating shapes. This is a
@@ -2334,8 +2343,8 @@ same pressure law on the hydroelastic faces; no separate linear stiffness law is
 applied to reduced penetrating contacts. The evaluated pressure is stored once
 per buffered face because the pair separation does not contain either shape's
 individual SDF depth. Speculative contacts do not use this stored pressure;
-their activation stiffness uses the declared ``kh`` values and a fixed
-activation area of 0.01 m\ :sup:`2`.
+their activation stiffness uses the declared ``kh`` values and the area each
+kept face stands for.
 
 See :github:`newton/examples/contacts/example_nut_bolt_hydro.py` for a worked
 example.

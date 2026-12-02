@@ -68,8 +68,6 @@ EPS_LARGE = 1e-8
 EPS_SMALL = 1e-20
 MIN_FRICTION_SCALE = 1e-2
 SPECULATIVE_BIN_OFFSET = 128
-SPECULATIVE_CONTACT_AREA = 1.0e-2
-"""Area [m^2] that turns the pair's material stiffness into the activation stiffness of a speculative contact."""
 _NUM_VOXEL_GROUPS = (NUM_VOXEL_DEPTH_SLOTS + NUM_SPATIAL_DIRECTIONS) // (NUM_SPATIAL_DIRECTIONS + 1)
 assert NUM_NORMAL_BINS + _NUM_VOXEL_GROUPS <= SPECULATIVE_BIN_OFFSET
 assert SPECULATIVE_BIN_OFFSET + _NUM_VOXEL_GROUPS <= 256
@@ -328,6 +326,43 @@ def _register_voxel_contact(
         )
     else:
         wp.atomic_add(reducer_data.ht_insert_failures, 0, 1)
+
+
+@wp.func
+def _voxel_edges(aabb_lower: wp.vec3, aabb_upper: wp.vec3, resolution: wp.vec3i) -> wp.vec3:
+    """Edge lengths [m] of one voxel of a shape's reduction grid."""
+    size = aabb_upper - aabb_lower
+    return wp.vec3(
+        size[0] / float(wp.max(resolution[0], 1)),
+        size[1] / float(wp.max(resolution[1], 1)),
+        size[2] / float(wp.max(resolution[2], 1)),
+    )
+
+
+@wp.func
+def _voxel_largest_face(edges: wp.vec3) -> float:
+    """Area [m^2] of the largest face of a reduction voxel."""
+    return wp.max(edges[0] * edges[1], wp.max(edges[1] * edges[2], edges[0] * edges[2]))
+
+
+@wp.func
+def _voxel_section(normal: wp.vec3, edges: wp.vec3) -> float:
+    """Mean area [m^2] of a flat surface with unit normal ``normal`` inside a reduction voxel it crosses.
+
+    This is the voxel's volume over its width along the normal: the voxel's face for a normal along a grid
+    axis. It is the mean over the positions of a surface that runs through the grid. A surface outside the
+    shape's bounds is binned in the boundary voxels, where a tilted surface gets less than its area.
+    """
+    volume = edges[0] * edges[1] * edges[2]
+    if volume > 0.0:
+        # For a unit normal the width is at least the smallest edge.
+        return volume / (wp.abs(normal[0]) * edges[0] + wp.abs(normal[1]) * edges[1] + wp.abs(normal[2]) * edges[2])
+    # A flat grid (one edge is zero) has no volume: use the voxel's silhouette along the normal.
+    return (
+        wp.abs(normal[0]) * edges[1] * edges[2]
+        + wp.abs(normal[1]) * edges[0] * edges[2]
+        + wp.abs(normal[2]) * edges[0] * edges[1]
+    )
 
 
 # =============================================================================
@@ -638,15 +673,40 @@ def get_reduce_hydroelastic_contacts_kernel(deterministic: bool = False):
 
             if depth >= 0.0:
                 # Keep speculative selection in a disjoint key namespace so it
-                # cannot replace penetrating winners. These entries carry no
-                # aggregate force and therefore export the selected raw faces.
-                aabb_lower = shape_collision_aabb_lower[shape_b]
-                aabb_upper = shape_collision_aabb_upper[shape_b]
-                voxel_idx = compute_voxel_index(
-                    position,
-                    aabb_lower,
-                    aabb_upper,
+                # cannot replace penetrating winners. Every speculative face of a pair is
+                # binned in one reduction grid: that of the shape whose voxel has the smaller
+                # largest face (shape b when the two are equal). The choice depends on the
+                # pair alone, never on the contact, so the faces of one pair do not split
+                # between two grids. The kept face stands for the speculative surface inside
+                # its voxel: the mean area of a flat surface with the contact's normal through
+                # that voxel replaces the face's own area, stored when the face was buffered.
+                host = shape_b
+                position_host = position
+                normal_host = normal
+                edges = _voxel_edges(
+                    shape_collision_aabb_lower[shape_b],
+                    shape_collision_aabb_upper[shape_b],
                     shape_voxel_resolution[shape_b],
+                )
+                edges_a = _voxel_edges(
+                    shape_collision_aabb_lower[shape_a],
+                    shape_collision_aabb_upper[shape_a],
+                    shape_voxel_resolution[shape_a],
+                )
+                if _voxel_largest_face(edges_a) < _voxel_largest_face(edges):
+                    host = shape_a
+                    edges = edges_a
+                    b_to_a = wp.transform_multiply(
+                        wp.transform_inverse(shape_transform[shape_a]), shape_transform[shape_b]
+                    )
+                    position_host = wp.transform_point(b_to_a, position)
+                    normal_host = wp.transform_vector(b_to_a, normal)
+                reducer_data.contact_area[contact_id] = _voxel_section(normal_host, edges)
+                voxel_idx = compute_voxel_index(
+                    position_host,
+                    shape_collision_aabb_lower[host],
+                    shape_collision_aabb_upper[host],
+                    shape_voxel_resolution[host],
                 )
                 _register_voxel_contact(
                     shape_a,
@@ -998,8 +1058,10 @@ def create_export_hydroelastic_reduced_contacts_kernel(
 
     This ensures the total contact force from the K reduced contacts equals the
     aggregate force from all original contacts under any user-supplied
-    ``pressure_func``. Speculative contact activation stiffness uses
-    ``SPECULATIVE_CONTACT_AREA`` and the pair's series-combined material slope.
+    ``pressure_func``. Speculative contact activation stiffness is the pair's
+    series-combined material slope times the area the kept face stands for: the
+    mean area of a flat surface with the contact's normal through one voxel of
+    the reduction grid of the pair's shape with the smaller voxel.
 
     .. important::
 
@@ -1280,12 +1342,12 @@ def create_export_hydroelastic_reduced_contacts_kernel(
                     if shared_stiffness == 0.0:
                         # Normal-bin entry but aggregate stiffness unavailable.
                         # Penetrating: pick c_stiffness so F = c_stiffness*(-d)
-                        # equals area * pressure. Speculative activation uses
-                        # geometric area and the pair material slope.
+                        # equals area * pressure. Speculative activation uses the
+                        # area the kept face stands for and the pair material slope.
                         if depth < 0.0:
                             c_stiffness = area_i * pressure_i / wp.max(-depth, wp.static(EPS_SMALL))
                         else:
-                            c_stiffness = SPECULATIVE_CONTACT_AREA * k_eff_first
+                            c_stiffness = area_i * k_eff_first
 
                     # Moment matching friction adjustment
                     if wp.static(moment_matching) and depth < 0.0:
@@ -1384,12 +1446,12 @@ def create_export_hydroelastic_reduced_contacts_kernel(
                     elif depth < 0.0:
                         c_stiffness = area_i * pressure_i / wp.max(-depth, wp.static(EPS_SMALL))
                     else:
-                        c_stiffness = SPECULATIVE_CONTACT_AREA * k_eff_first
+                        c_stiffness = area_i * k_eff_first
 
                 if depth >= 0.0:
                     # Speculative contacts never inherit penetrating
                     # force/wrench-matching stiffness from a mixed bin.
-                    c_stiffness = SPECULATIVE_CONTACT_AREA * k_eff_first
+                    c_stiffness = area_i * k_eff_first
                     c_friction_scale = 1.0
 
                 # Transform contact to world space

@@ -709,7 +709,8 @@ class GlobalContactReducerData:
     contact_fingerprints: wp.array[wp.int32]
 
     # Optional hydroelastic data
-    # contact_area: force-bearing area when penetrating, full face area when speculative
+    # contact_area: force-bearing area when penetrating, face area when speculative (the
+    # hydroelastic reducer replaces a speculative face's area by the area it stands for)
     contact_area: wp.array[wp.float32]
     # contact_pressure: current pressure evaluated once during contact generation
     contact_pressure: wp.array[wp.float32]
@@ -947,7 +948,8 @@ class GlobalContactReducer:
     - position_depth: vec4(position.x, position.y, position.z, depth)
     - normal: vec2(octahedral-encoded unit normal)
     - shape_pairs: vec2i(shape_a, shape_b)
-    - contact_area: force-bearing area when penetrating, full face area when speculative
+    - contact_area: force-bearing area when penetrating, face area when speculative; the
+      hydroelastic reducer replaces a speculative face's area by the area it stands for
       (optional, per hydroelastic contact)
     - contact_pressure: current face pressure (optional, per hydroelastic contact)
 
@@ -958,7 +960,8 @@ class GlobalContactReducer:
         normal: vec2 array storing octahedral-encoded contact normal
         shape_pairs: vec2i array storing (shape_a, shape_b) per contact
         contact_area: float array storing force-bearing area for penetrating
-            contacts and full face area for speculative contacts (for hydroelastic)
+            contacts and face area for speculative contacts, which the hydroelastic
+            reducer replaces by the area the kept face stands for (for hydroelastic)
         contact_pressure: float array storing current face pressure per contact (for hydroelastic)
         contact_count: Atomic counter for allocated contacts
         hashtable: HashTable for tracking best contacts (keys only)

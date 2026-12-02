@@ -3477,7 +3477,9 @@ class NarrowPhase:
             shape_flags: Array of shape flags for each shape (includes ShapeFlags.HYDROELASTIC)
             shape_collision_aabb_lower: Local-space AABB lower bounds for each shape (for voxel binning)
             shape_collision_aabb_upper: Local-space AABB upper bounds for each shape (for voxel binning)
-            shape_voxel_resolution: Voxel grid resolution for each shape (for voxel binning)
+            shape_voxel_resolution: Voxel grid resolution for each shape (for voxel binning). With
+                hydroelastic contact reduction one voxel of this grid also sets the area, and so the
+                stiffness, of each speculative contact.
             shape_interior_point: Optional scaled local-space point inside each shape [m],
                 used to cull back-facing mesh triangles and seed triangle contacts. If
                 ``None``, convex-mesh volume centroids are computed on each launch.
@@ -4384,7 +4386,9 @@ class NarrowPhase:
             shape_collision_radius: Array of collision radii for each shape (for AABB fallback for planes/meshes)
             shape_collision_aabb_lower: Local-space AABB lower bounds for each shape (for voxel binning)
             shape_collision_aabb_upper: Local-space AABB upper bounds for each shape (for voxel binning)
-            shape_voxel_resolution: Voxel grid resolution for each shape (for voxel binning)
+            shape_voxel_resolution: Voxel grid resolution for each shape (for voxel binning). With
+                hydroelastic contact reduction one voxel of this grid also sets the area, and so the
+                stiffness, of each speculative contact.
             shape_interior_point: Optional scaled local-space point inside each shape [m],
                 used to cull back-facing mesh triangles and seed triangle contacts. If
                 ``None``, convex-mesh volume centroids are computed on each launch.
