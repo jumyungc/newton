@@ -19,6 +19,7 @@ Runs:
 """
 
 import argparse
+import logging
 import tempfile
 from pathlib import Path
 
@@ -29,6 +30,8 @@ import warp as wp
 import newton
 import newton.examples
 from newton.geometry import HydroelasticSDF
+
+logger = logging.getLogger(__name__)
 
 # Assembly type for the nut and bolt
 ASSEMBLY_STR = "m20_loose"
@@ -320,9 +323,9 @@ class Example:
         self.capture()
 
     def _build_nut_bolt_scene(self) -> newton.ModelBuilder:
-        print("Downloading nut/bolt assets...")
+        logger.info("Downloading nut/bolt assets...")
         asset_path = newton.examples.download_external_git_folder(ISAACGYM_ENVS_REPO_URL, ISAACGYM_NUT_BOLT_FOLDER)
-        print(f"Assets downloaded to: {asset_path}")
+        logger.info("Assets downloaded to: %s", asset_path)
 
         world_builder = newton.ModelBuilder()
         world_builder.default_shape_cfg.gap = 0.001 * self.scene_scale
@@ -421,11 +424,10 @@ class Example:
             self.nut_body_indices = None
             return
 
-        # Replicated worlds repeat labels, so list.index() would find only the first world's bodies.
-        labels = self.model.body_label
-        self.bolt_body_indices = [idx for idx, label in enumerate(labels) if label.startswith("bolt_")]
-        self.nut_body_indices = [idx for idx, label in enumerate(labels) if label.startswith("nut_")]
-        assert len(self.nut_body_indices) == len(self.bolt_body_indices) == self.world_count * self.num_per_world
+        # Replication preserves assembly order, so the lists stay paired across worlds.
+        self.bolt_body_indices = [i for i, label in enumerate(self.model.body_label) if label.startswith("bolt_")]
+        self.nut_body_indices = [i for i, label in enumerate(self.model.body_label) if label.startswith("nut_")]
+        assert len(self.bolt_body_indices) == len(self.nut_body_indices) == self.world_count * self.num_per_world
 
         # Store initial transforms
         body_q = self.state_0.body_q.numpy()
@@ -465,7 +467,6 @@ class Example:
 
         - Bolts should stay approximately in place (limited displacement)
         - Nuts should rotate (thread engagement) and move slightly downward
-        - Nuts should stay within 5 mm of their bolt's axis
         """
         body_q = self.state_0.body_q.numpy()
 
@@ -482,20 +483,15 @@ class Example:
 
         # The 45 degree threshold catches stalled thread engagement while
         # allowing observed solver/contact-count variation.
-        # A nut more than 5 mm off the bolt's axis has left the bolt. Rotation and descent check the
-        # engagement; the descent is a world-frame drop and includes the 4 mm by which bolt and nut
-        # settle on the ground at the start.
-        max_nut_radial_offset = 0.005
         min_rotation_threshold = np.radians(45.0)
         min_descent = 0.005
-        for i, nut_idx in enumerate(self.nut_body_indices):
-            bolt_pos = body_q[self.bolt_body_indices[i]][:2]
-            nut_pos = body_q[nut_idx][:2]
-            radial_offset = float(np.linalg.norm(nut_pos - bolt_pos))
-            assert radial_offset < max_nut_radial_offset, (
-                f"Nut {i}: escaped bolt axis. "
-                f"Radial offset={radial_offset:.4f} (max allowed={max_nut_radial_offset:.4f})"
-            )
+        for i in range(len(self.nut_body_indices)):
+            # A nut falling off can also satisfy the rotation and descent checks.
+            bolt_q = body_q[self.bolt_body_indices[i]]
+            bolt_axis = np.array(wp.quat_rotate(wp.quat(bolt_q[3:]), wp.vec3(0.0, 0.0, 1.0)))
+            offset = body_q[self.nut_body_indices[i], :3] - bolt_q[:3]
+            radial_offset = np.linalg.norm(offset - np.dot(offset, bolt_axis) * bolt_axis)
+            assert radial_offset < 0.005 * self.scene_scale, f"Nut {i}: left the bolt axis by {radial_offset:.4f} m"
 
             # Check rotation occurred
             max_rotation = self.nut_max_rotation_change[i]
